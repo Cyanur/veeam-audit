@@ -2553,9 +2553,19 @@ function Get-VeeamJobStorageAudit {
     }
     Write-AuditLog "$($sessionList.Count) session(s) retenue(s) sur la periode." -Level INFO
 
+    # Cumuls pour la ligne TOTAL
+    $sumBackup = 0.0; $sumSource = 0.0; $sumFiles = 0; $sumProcessed = 0.0
+    $sumRead = 0.0; $sumWritten = 0.0; $sumSessions = 0; $totalJobs = 0
+
     foreach ($job in $Jobs) {
         $jobName = "$($job.'Nom du job')"
         $jobId   = "$($job.Id)"
+
+        # Backup Copy et replications exclus (taux de changement non pertinent)
+        if ("$($job.Type)" -match 'Copy|Replica|Réplic|Replic') {
+            Write-AuditLog "  $jobName ($($job.Type)) : exclu de l'occupation / du taux de changement." -Level INFO
+            continue
+        }
 
         try {
             # ---------- Occupation
@@ -2699,6 +2709,13 @@ function Get-VeeamJobStorageAudit {
 
             $dailyPct = if ($null -ne $avgRead -and $null -ne $lastProcessed) { ConvertTo-Percent $avgRead $lastProcessed } else { $null }
 
+            $totalJobs++
+            $sumBackup += $totalBackup; $sumSource += $totalSource; $sumFiles += $fileCount
+            if ($null -ne $lastProcessed) { $sumProcessed += $lastProcessed }
+            if ($null -ne $avgRead)       { $sumRead      += $avgRead }
+            if ($null -ne $avgWritten)    { $sumWritten   += $avgWritten }
+            $sumSessions += $analysed
+
             $result.Add([pscustomobject]@{
                 'Nom du job'                     = $jobName
                 'Type'                           = $job.Type
@@ -2726,7 +2743,32 @@ function Get-VeeamJobStorageAudit {
         }
     }
 
-    Write-AuditLog "$($result.Count) job(s) analysé(s) pour l'occupation / le taux de changement." -Level OK
+    if ($totalJobs -gt 0) {
+        $totalDaily = if ($sumProcessed -gt 0) { [math]::Round(($sumRead / $sumProcessed) * 100, 1) } else { $script:NA }
+        $result.Add([pscustomobject]@{
+            'Nom du job'                     = "TOTAL ($totalJobs jobs)"
+            'Type'                           = $script:NA
+            'Repository'                     = $script:NA
+            'Fichiers de sauvegarde'         = $sumFiles
+            'Occupation sur disque'          = Format-Size $sumBackup
+            'Volume logique cumulé (tous points)' = if ($sumSource -gt 0) { Format-Size $sumSource } else { $script:NA }
+            'Ratio global (logique / occupé)'     = if ($sumSource -gt 0 -and $sumBackup -gt 0) { '{0:N1}x' -f ($sumSource / $sumBackup) } else { $script:NA }
+            'Plus ancien point'              = $script:NA
+            'Plus récent point'              = $script:NA
+            'Données source (dernier run)'   = Format-Size $sumProcessed
+            'Volume modifié moyen / jour'    = Format-Size $sumRead
+            'Écrit moyen / jour (après réduction)' = Format-Size $sumWritten
+            'Taux de changement moyen (%)'   = $script:NA
+            'Taux de changement max (%)'     = $script:NA
+            'Taux journalier (% / jour)'     = $totalDaily
+            'Méthode occupation'             = $script:NA
+            'Sessions analysées'             = $sumSessions
+            'Période (jours)'                = $Days
+            'Méthode'                        = 'Cumul pondéré : volume modifié total / données source totales'
+        }) | Out-Null
+    }
+
+    Write-AuditLog "$totalJobs job(s) analysé(s) pour l'occupation / le taux de changement (Backup Copy et réplications exclus)." -Level OK
     return $result
 }
 

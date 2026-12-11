@@ -39,6 +39,9 @@
     Nombre maximal de bandes detaillees dans le rapport (500 par defaut).
     La synthese par media pool porte toujours sur la totalite des bandes.
 
+.PARAMETER ChangeRateDays
+    Periode (en jours) analysee pour le taux de changement journalier par job (14 par defaut).
+
 .PARAMETER SkipRemoteQueries
     N'interroge pas les serveurs distants (WMI/CIM, services, registre).
     Accelere l'audit et evite les erreurs si le RPC/WinRM est filtre.
@@ -85,6 +88,10 @@ param(
     [Parameter()]
     [ValidateRange(0, 100000)]
     [int]$TapeMediaLimit = 500,
+
+    [Parameter()]
+    [ValidateRange(1, 365)]
+    [int]$ChangeRateDays = 14,
 
     [Parameter()]
     [switch]$SkipRemoteQueries,
@@ -2494,6 +2501,238 @@ function Get-VeeamStorageInfrastructureAudit {
 
 #endregion
 
+#region ---------------------------------------------------------------- Occupation & taux de changement
+
+function Get-VeeamJobStorageAudit {
+    <#
+        Occupation des sauvegardes par job + taux de changement journalier.
+
+        Occupation : somme des fichiers de sauvegarde (CStorage.Stats) de chaque chaine
+        retournee par Get-VBRBackup, rattachee au job par JobId (puis par nom).
+
+        Taux de changement : calcule a partir des sessions de la periode analysee.
+        Veeam n'expose pas de "change rate" natif ; on utilise
+            taux (%) = donnees lues (Progress.ReadSize) / donnees source traitees (Progress.ProcessedUsedSize)
+        sur les sessions incrementales (avec CBT/RCT/CT, ReadSize ~ blocs modifies).
+        Les sessions full (active full, synthetic full) sont ecartees quand Veeam permet de les identifier.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Jobs,
+        [ValidateRange(1, 365)][int]$Days = 14
+    )
+
+    Write-AuditLog "Collecte de l'occupation et du taux de changement par job (sur $Days jour(s))..." -Level STEP
+
+    $result = New-Object System.Collections.Generic.List[psobject]
+    $since  = (Get-Date).AddDays(-$Days)
+
+    # --- 1. Chaines de sauvegarde (cles precalculees, sans table de hachage)
+    $backups   = @(Invoke-VBRCommand -Name 'Get-VBRBackup')
+    $chainList = @(foreach ($backup in $backups) {
+        [pscustomobject]@{
+            JobId   = "$(Get-Prop $backup @('JobId'))"
+            JobName = "$(Get-Prop $backup @('JobName', 'Name'))"
+            Backup  = $backup
+        }
+    })
+    Write-AuditLog "$($chainList.Count) chaine(s) de sauvegarde trouvee(s)." -Level INFO
+
+    # --- 2. Sessions de la periode (cle JobId precalculee)
+    $sessionList = New-Object System.Collections.Generic.List[object]
+    foreach ($cmdlet in @('Get-VBRBackupSession', 'Get-VBRComputerBackupJobSession')) {
+        foreach ($session in @(Invoke-VBRCommand -Name $cmdlet -Quiet)) {
+            $created = Get-Prop $session @('CreationTime', 'CreationTimeUTC', 'Info.CreationTime')
+            if ($null -eq $created) { continue }
+            try { if (([datetime]$created).Ticks -lt $since.Ticks) { continue } } catch { continue }
+
+            $jid = "$(Get-Prop $session @('JobId', 'Info.JobId'))"
+            if (-not $jid) { continue }
+            $sessionList.Add([pscustomobject]@{ JobId = $jid; JobName = "$(Get-Prop $session @('JobName', 'Info.JobName'))"; Session = $session }) | Out-Null
+        }
+    }
+    Write-AuditLog "$($sessionList.Count) session(s) retenue(s) sur la periode." -Level INFO
+
+    foreach ($job in $Jobs) {
+        $jobName = "$($job.'Nom du job')"
+        $jobId   = "$($job.Id)"
+
+        try {
+            # ---------- Occupation
+            $chains = @()
+            if ($jobId) { $chains = @($chainList | Where-Object { $_.JobId -eq $jobId } | ForEach-Object { $_.Backup }) }
+            if ($chains.Count -eq 0) { $chains = @($chainList | Where-Object { $_.JobName -eq $jobName } | ForEach-Object { $_.Backup }) }
+
+            $totalBackup = 0.0
+            $totalSource = 0.0
+            $fileCount   = 0
+            $oldest      = $null
+            $newest      = $null
+            $dedupList   = New-Object System.Collections.Generic.List[double]
+            $compList    = New-Object System.Collections.Generic.List[double]
+
+            $occMethod = 'aucune'
+            $occNote   = ''
+            $pointCount = 0
+
+            foreach ($chain in $chains) {
+                # 1) GetAllStorages  2) GetAllChildrenStorages  (appel direct pour remonter l'erreur eventuelle)
+                $storages = @()
+                foreach ($mName in @('GetAllStorages', 'GetAllChildrenStorages')) {
+                    if ($storages.Count -gt 0) { break }
+                    if ($null -eq $chain.PSObject.Methods[$mName]) { $occNote += "$mName absente; "; continue }
+                    try {
+                        $storages = @($chain.$mName() | Where-Object { $null -ne $_ })
+                        if ($storages.Count -gt 0) { $occMethod = $mName } else { $occNote += "$mName vide; " }
+                    }
+                    catch { $occNote += "$mName : $($_.Exception.Message); " }
+                }
+
+                foreach ($storage in $storages) {
+                    $bs = Get-Prop $storage @('Stats.BackupSize', 'Info.Stats.BackupSize')
+                    $ds = Get-Prop $storage @('Stats.DataSize',   'Info.Stats.DataSize')
+                    if ($null -ne $bs) { $totalBackup += [double]$bs }
+                    if ($null -ne $ds) { $totalSource += [double]$ds }
+                    $fileCount++
+
+                    $dr = Get-Prop $storage @('Stats.DedupRatio')
+                    $cr = Get-Prop $storage @('Stats.CompressRatio')
+                    if ($null -ne $dr -and [double]$dr -gt 0) { $dedupList.Add([double]$dr) | Out-Null }
+                    if ($null -ne $cr -and [double]$cr -gt 0) { $compList.Add([double]$cr)  | Out-Null }
+
+                    $ct = Get-Prop $storage @('CreationTime', 'CreationTimeUtc', 'Info.CreationTime')
+                    if ($ct) {
+                        try {
+                            $ctd = [datetime]$ct
+                            if ($null -eq $oldest -or $ctd.Ticks -lt $oldest.Ticks) { $oldest = $ctd }
+                            if ($null -eq $newest -or $ctd.Ticks -gt $newest.Ticks) { $newest = $ctd }
+                        } catch { }
+                    }
+                }
+
+                # 3) Repli : points de restauration (ApproxSize)
+                if ($storages.Count -eq 0) {
+                    $points = @(Invoke-VBRCommand -Name 'Get-VBRRestorePoint' -Parameters @{ Backup = $chain } -Quiet)
+                    foreach ($point in $points) {
+                        $ap = Get-Prop $point @('ApproxSize')
+                        if ($null -eq $ap) { continue }
+                        $totalBackup += [double]$ap
+                        $fileCount++
+                        $pointCount++
+                        $ct = Get-Prop $point @('CreationTime', 'CreationTimeUTC')
+                        if ($ct) {
+                            try {
+                                $ctd = [datetime]$ct
+                                if ($null -eq $oldest -or $ctd.Ticks -lt $oldest.Ticks) { $oldest = $ctd }
+                                if ($null -eq $newest -or $ctd.Ticks -gt $newest.Ticks) { $newest = $ctd }
+                            } catch { }
+                        }
+                    }
+                    if ($points.Count -gt 0) { $occMethod = 'Get-VBRRestorePoint (ApproxSize)' }
+                    else { $occNote += 'Get-VBRRestorePoint vide; ' }
+                }
+            }
+            if ($chains.Count -eq 0) { $occNote = 'aucune chaine rattachee au job (JobId/nom)' }
+            Write-AuditLog "  $jobName : chaines=$($chains.Count), fichiers/points=$fileCount, methode=$occMethod $occNote" -Level INFO
+
+            # ---------- Taux de changement
+            $sessions = @()
+            if ($jobId) { $sessions = @($sessionList | Where-Object { $_.JobId -eq $jobId } | ForEach-Object { $_.Session }) }
+            # Repli par nom (Backup Copy : l'Id des sessions peut differer de l'Id du job)
+            if ($sessions.Count -eq 0) {
+                $sessions = @($sessionList | Where-Object { $_.JobName -eq $jobName -or $_.JobName -like "$jobName*" } | ForEach-Object { $_.Session })
+            }
+
+            $perDay        = @{}
+            $rates         = New-Object System.Collections.Generic.List[double]
+            $lastProcessed = $null
+            $fullKnown     = $true
+            $analysed      = 0
+
+            $lastSessionTime = $null
+            $skipResult = 0; $skipSize = 0; $skipFull = 0
+            $resSeen = @{}
+            foreach ($session in $sessions) {
+                $res = "$(Get-Prop $session @('Result', 'Info.Result'))"
+                $resSeen[$res] = 1
+                if ($res -notmatch 'Success|Warning') { $skipResult++; continue }
+
+                $processed = Get-Prop $session @('Progress.ProcessedUsedSize', 'Progress.TotalUsedSize', 'Info.Progress.ProcessedUsedSize')
+                $read      = Get-Prop $session @('Progress.ReadSize', 'Info.Progress.ReadSize')
+                $written   = Get-Prop $session @('Progress.TransferedSize', 'Progress.TransferredSize', 'Info.Progress.TransferedSize')
+                if ($null -eq $processed -or [double]$processed -le 0 -or $null -eq $read) { $skipSize++; continue }
+
+                # Ecarter les full : Info.SessionAlgorithm (Full / Increment) selon version
+                $algo = "$(Get-Prop $session @('Info.SessionAlgorithm', 'SessionAlgorithm'))"
+                if ($algo -match 'Full') { $skipFull++; continue }
+                if (-not $algo) { $fullKnown = $false }
+
+                $analysed++
+                $created = Get-Prop $session @('CreationTime', 'CreationTimeUTC')
+                $createdDt = $null
+                try { $createdDt = [datetime]$created } catch { }
+                if ($null -ne $createdDt -and ($null -eq $lastSessionTime -or $createdDt.Ticks -gt $lastSessionTime.Ticks)) {
+                    $lastSessionTime = $createdDt
+                    $lastProcessed   = [double]$processed
+                }
+                $rate = ([double]$read / [double]$processed) * 100
+                $rates.Add($rate) | Out-Null
+
+                if ($null -eq $createdDt) { continue }
+                $day = $createdDt.ToString('yyyy-MM-dd')
+                if (-not $perDay.ContainsKey($day)) { $perDay[$day] = [pscustomobject]@{ Read = 0.0; Written = 0.0 } }
+                $perDay[$day].Read += [double]$read
+                if ($null -ne $written) { $perDay[$day].Written += [double]$written }
+            }
+
+            $avgRate = $null; $maxRate = $null; $avgRead = $null; $avgWritten = $null
+            if ($rates.Count -gt 0) {
+                $avgRate = [math]::Round(($rates | Measure-Object -Average).Average, 1)
+                $maxRate = [math]::Round(($rates | Measure-Object -Maximum).Maximum, 1)
+                $avgRead    = ($perDay.Values | ForEach-Object { $_.Read }    | Measure-Object -Average).Average
+                $avgWritten = ($perDay.Values | ForEach-Object { $_.Written } | Measure-Object -Average).Average
+            }
+
+            $methode = if ($analysed -eq 0)   { "Aucune session exploitable (sessions=$($sessions.Count), résultat hors Success/Warning=$skipResult [$($resSeen.Keys -join ',')], sans taille=$skipSize, fulls=$skipFull)" }
+                       elseif ($fullKnown)    { 'Incrémentiels uniquement' }
+                       else                   { 'Fulls non identifiables (valeurs surestimées possibles)' }
+
+            $dailyPct = if ($null -ne $avgRead -and $null -ne $lastProcessed) { ConvertTo-Percent $avgRead $lastProcessed } else { $null }
+
+            $result.Add([pscustomobject]@{
+                'Nom du job'                     = $jobName
+                'Type'                           = $job.Type
+                'Repository'                     = $job.Repository
+                'Fichiers de sauvegarde'         = if ($fileCount -gt 0) { $fileCount } else { $script:NA }
+                'Occupation sur disque'          = if ($fileCount -gt 0) { Format-Size $totalBackup } else { $script:NA }
+                'Volume logique cumulé (tous points)' = if ($fileCount -gt 0 -and $totalSource -gt 0) { Format-Size $totalSource } else { $script:NA }
+                'Ratio global (logique / occupé)'     = if ($totalSource -gt 0 -and $totalBackup -gt 0) { '{0:N1}x' -f ($totalSource / $totalBackup) } else { $script:NA }
+                'Plus ancien point'              = Format-DateValue $oldest
+                'Plus récent point'              = Format-DateValue $newest
+                'Données source (dernier run)'   = if ($null -ne $lastProcessed) { Format-Size $lastProcessed } else { $script:NA }
+                'Volume modifié moyen / jour'    = if ($null -ne $avgRead)    { Format-Size $avgRead }    else { $script:NA }
+                'Écrit moyen / jour (après réduction)' = if ($null -ne $avgWritten) { Format-Size $avgWritten } else { $script:NA }
+                'Taux de changement moyen (%)'   = if ($null -ne $avgRate) { $avgRate } else { $script:NA }
+                'Taux de changement max (%)'     = if ($null -ne $maxRate) { $maxRate } else { $script:NA }
+                'Taux journalier (% / jour)'     = if ($null -ne $dailyPct) { $dailyPct } else { $script:NA }
+                'Méthode occupation'             = if ($fileCount -gt 0) { $occMethod } else { "$occMethod - $occNote" }
+                'Sessions analysées'             = $analysed
+                'Période (jours)'                = $Days
+                'Méthode'                        = $methode
+            }) | Out-Null
+        }
+        catch {
+            Write-AuditLog "Job '$jobName' : occupation/taux de changement - [$($_.Exception.GetType().Name)] $($_.Exception.Message) | ligne $($_.InvocationInfo.ScriptLineNumber) : $($_.InvocationInfo.Line.Trim())" -Level WARN
+        }
+    }
+
+    Write-AuditLog "$($result.Count) job(s) analysé(s) pour l'occupation / le taux de changement." -Level OK
+    return $result
+}
+
+#endregion
+
+
 #region ---------------------------------------------------------------- Synthese & rapport
 
 function Get-VeeamGlobalStatus {
@@ -2827,6 +3066,11 @@ footer { color:var(--muted); font-size:12px; text-align:center; margin-top:24px;
     [void]$html.AppendLine((ConvertTo-AuditHtmlTable -Data $Audit.Jobs -ExcludeColumns @('Id', 'RepositoryId')))
     [void]$html.AppendLine('</div>')
 
+    [void]$html.AppendLine('<div class="panel"><h2>10 bis. Occupation des sauvegardes et taux de changement par job</h2>')
+    [void]$html.AppendLine('<p class="note">Taux de changement = données lues / données source traitées sur les sessions incrémentales de la période analysée.</p>')
+    [void]$html.AppendLine((ConvertTo-AuditHtmlTable -Data $Audit.JobStorage))
+    [void]$html.AppendLine('</div>')
+
     # --- Bandes
     [void]$html.AppendLine('<div class="panel"><h2>11. Jobs de sauvegarde sur bande</h2>')
     [void]$html.AppendLine((ConvertTo-AuditHtmlTable -Data $Audit.TapeJobs))
@@ -2895,6 +3139,7 @@ function Export-AuditCsv {
 
     $sections = [ordered]@{
         'Jobs'                  = @($Audit.Jobs | Select-Object -Property * -ExcludeProperty Id, RepositoryId)
+        'OccupationJobs'        = @($Audit.JobStorage)
         'Repositories'          = @($Audit.Repositories | Select-Object -Property * -ExcludeProperty TauxNumerique)
         'SOBR'                  = @($Audit.ScaleOutRepositories)
         'Proxies'               = @($Audit.Proxies)
@@ -2997,6 +3242,7 @@ try {
     # 5. Collectes
     $jobsAudit    = Get-VeeamJobAudit -RepositoryIndex $repositoryIndex
     $reposAudit   = Get-VeeamRepositoryAudit -Jobs $jobsAudit
+    $jobStorageAudit = Get-VeeamJobStorageAudit -Jobs $jobsAudit -Days $ChangeRateDays
     $sobrAudit    = Get-VeeamSobrAudit
     $licenseAudit = Get-VeeamLicenseAudit
     $proxyAudit   = Get-VeeamProxyAudit
@@ -3030,6 +3276,7 @@ try {
         Repositories         = $reposAudit
         ScaleOutRepositories = $sobrAudit
         Jobs                 = $jobsAudit
+        JobStorage           = $jobStorageAudit
         TapeJobs             = $tapeJobsAudit
         TapeMediaPools       = $tapePoolsAudit
         TapeMedia            = $tapeMediaAudit

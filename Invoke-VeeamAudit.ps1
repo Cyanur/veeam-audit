@@ -2556,6 +2556,7 @@ function Get-VeeamJobStorageAudit {
     # Cumuls pour la ligne TOTAL
     $sumBackup = 0.0; $sumSource = 0.0; $sumFiles = 0; $sumProcessed = 0.0
     $sumRead = 0.0; $sumWritten = 0.0; $sumSessions = 0; $totalJobs = 0
+    $minOldest = $null; $maxNewest = $null
 
     foreach ($job in $Jobs) {
         $jobName = "$($job.'Nom du job')"
@@ -2710,6 +2711,8 @@ function Get-VeeamJobStorageAudit {
             $dailyPct = if ($null -ne $avgRead -and $null -ne $lastProcessed) { ConvertTo-Percent $avgRead $lastProcessed } else { $null }
 
             $totalJobs++
+            if ($null -ne $oldest -and ($null -eq $minOldest -or $oldest.Ticks -lt $minOldest.Ticks)) { $minOldest = $oldest }
+            if ($null -ne $newest -and ($null -eq $maxNewest -or $newest.Ticks -gt $maxNewest.Ticks)) { $maxNewest = $newest }
             $sumBackup += $totalBackup; $sumSource += $totalSource; $sumFiles += $fileCount
             if ($null -ne $lastProcessed) { $sumProcessed += $lastProcessed }
             if ($null -ne $avgRead)       { $sumRead      += $avgRead }
@@ -2747,21 +2750,21 @@ function Get-VeeamJobStorageAudit {
         $totalDaily = if ($sumProcessed -gt 0) { [math]::Round(($sumRead / $sumProcessed) * 100, 1) } else { $script:NA }
         $result.Add([pscustomobject]@{
             'Nom du job'                     = "TOTAL ($totalJobs jobs)"
-            'Type'                           = $script:NA
-            'Repository'                     = $script:NA
+            'Type'                           = '-'
+            'Repository'                     = '-'
             'Fichiers de sauvegarde'         = $sumFiles
             'Occupation sur disque'          = Format-Size $sumBackup
             'Volume logique cumulé (tous points)' = if ($sumSource -gt 0) { Format-Size $sumSource } else { $script:NA }
             'Ratio global (logique / occupé)'     = if ($sumSource -gt 0 -and $sumBackup -gt 0) { '{0:N1}x' -f ($sumSource / $sumBackup) } else { $script:NA }
-            'Plus ancien point'              = $script:NA
-            'Plus récent point'              = $script:NA
+            'Plus ancien point'              = Format-DateValue $minOldest
+            'Plus récent point'              = Format-DateValue $maxNewest
             'Données source (dernier run)'   = Format-Size $sumProcessed
             'Volume modifié moyen / jour'    = Format-Size $sumRead
             'Écrit moyen / jour (après réduction)' = Format-Size $sumWritten
-            'Taux de changement moyen (%)'   = $script:NA
-            'Taux de changement max (%)'     = $script:NA
+            'Taux de changement moyen (%)'   = '-'
+            'Taux de changement max (%)'     = '-'
             'Taux journalier (% / jour)'     = $totalDaily
-            'Méthode occupation'             = $script:NA
+            'Méthode occupation'             = '-'
             'Sessions analysées'             = $sumSessions
             'Période (jours)'                = $Days
             'Méthode'                        = 'Cumul pondéré : volume modifié total / données source totales'
@@ -3053,6 +3056,13 @@ footer { color:var(--muted); font-size:12px; text-align:center; margin-top:24px;
 
     [void]$html.AppendLine('<div class="tiles">')
     [void]$html.AppendLine("<div class=`"tile status`"><div class=`"value $statusClass`">$(ConvertTo-HtmlSafe $summary.Statut)</div><div class=`"label`">Statut général</div></div>")
+    $totalRow = @($Audit.JobStorage | Where-Object { "$($_.'Nom du job')" -like 'TOTAL*' }) | Select-Object -First 1
+    if ($totalRow) {
+        $dailyTxt = if ($totalRow.'Taux journalier (% / jour)' -is [ValueType]) { "$($totalRow.'Taux journalier (% / jour)') %" } else { $script:NA }
+        [void]$html.AppendLine("<div class=`"tile`"><div class=`"value`">$(ConvertTo-HtmlSafe $totalRow.'Occupation sur disque')</div><div class=`"label`">Volumétrie sauvegardée</div></div>")
+        [void]$html.AppendLine("<div class=`"tile`"><div class=`"value`">$(ConvertTo-HtmlSafe $dailyTxt)</div><div class=`"label`">Taux de changement journalier</div></div>")
+        [void]$html.AppendLine("<div class=`"tile`"><div class=`"value`">$(ConvertTo-HtmlSafe $totalRow.'Volume modifié moyen / jour')</div><div class=`"label`">Volume modifié / jour</div></div>")
+    }
     [void]$html.AppendLine("<div class=`"tile`"><div class=`"value`">$($summary.NbJobs)</div><div class=`"label`">Jobs ($($summary.NbJobsActifs) actifs)</div></div>")
     [void]$html.AppendLine("<div class=`"tile`"><div class=`"value`">$($summary.NbJobsEchec)</div><div class=`"label`">Jobs en échec</div></div>")
     [void]$html.AppendLine("<div class=`"tile`"><div class=`"value`">$($summary.NbRepositories)</div><div class=`"label`">Repositories</div></div>")

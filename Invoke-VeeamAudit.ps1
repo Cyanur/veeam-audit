@@ -2557,6 +2557,7 @@ function Get-VeeamJobStorageAudit {
     $sumBackup = 0.0; $sumSource = 0.0; $sumFiles = 0; $sumProcessed = 0.0
     $sumRead = 0.0; $sumWritten = 0.0; $sumSessions = 0; $totalJobs = 0
     $minOldest = $null; $maxNewest = $null
+    $sumReadAll = 0.0; $sumWrittenAll = 0.0
 
     foreach ($job in $Jobs) {
         $jobName = "$($job.'Nom du job')"
@@ -2662,6 +2663,7 @@ function Get-VeeamJobStorageAudit {
 
             $lastSessionTime = $null
             $skipResult = 0; $skipSize = 0; $skipFull = 0
+            $jobReadTot = 0.0; $jobWrittenTot = 0.0
             $resSeen = @{}
             foreach ($session in $sessions) {
                 $res = "$(Get-Prop $session @('Result', 'Info.Result'))"
@@ -2693,7 +2695,10 @@ function Get-VeeamJobStorageAudit {
                 $day = $createdDt.ToString('yyyy-MM-dd')
                 if (-not $perDay.ContainsKey($day)) { $perDay[$day] = [pscustomobject]@{ Read = 0.0; Written = 0.0 } }
                 $perDay[$day].Read += [double]$read
-                if ($null -ne $written) { $perDay[$day].Written += [double]$written }
+                if ($null -ne $written) {
+                    $perDay[$day].Written += [double]$written
+                    if ([double]$written -gt 0) { $jobReadTot += [double]$read; $jobWrittenTot += [double]$written }
+                }
             }
 
             $avgRate = $null; $maxRate = $null; $avgRead = $null; $avgWritten = $null
@@ -2711,6 +2716,7 @@ function Get-VeeamJobStorageAudit {
             $dailyPct = if ($null -ne $avgRead -and $null -ne $lastProcessed) { ConvertTo-Percent $avgRead $lastProcessed } else { $null }
 
             $totalJobs++
+            $sumReadAll += $jobReadTot; $sumWrittenAll += $jobWrittenTot
             if ($null -ne $oldest -and ($null -eq $minOldest -or $oldest.Ticks -lt $minOldest.Ticks)) { $minOldest = $oldest }
             if ($null -ne $newest -and ($null -eq $maxNewest -or $newest.Ticks -gt $maxNewest.Ticks)) { $maxNewest = $newest }
             $sumBackup += $totalBackup; $sumSource += $totalSource; $sumFiles += $fileCount
@@ -2736,6 +2742,7 @@ function Get-VeeamJobStorageAudit {
                 'Taux de changement max (%)'     = if ($null -ne $maxRate) { $maxRate } else { $script:NA }
                 'Taux journalier (% / jour)'     = if ($null -ne $dailyPct) { $dailyPct } else { $script:NA }
                 'Méthode occupation'             = if ($fileCount -gt 0) { $occMethod } else { "$occMethod - $occNote" }
+                'Ratio réduction Veeam (lu / écrit)' = if ($jobWrittenTot -gt 0) { '{0:N2}x' -f ($jobReadTot / $jobWrittenTot) } else { $script:NA }
                 'Sessions analysées'             = $analysed
                 'Période (jours)'                = $Days
                 'Méthode'                        = $methode
@@ -2765,6 +2772,7 @@ function Get-VeeamJobStorageAudit {
             'Taux de changement max (%)'     = '-'
             'Taux journalier (% / jour)'     = $totalDaily
             'Méthode occupation'             = '-'
+            'Ratio réduction Veeam (lu / écrit)' = if ($sumWrittenAll -gt 0) { '{0:N2}x' -f ($sumReadAll / $sumWrittenAll) } else { '-' }
             'Sessions analysées'             = $sumSessions
             'Période (jours)'                = $Days
             'Méthode'                        = 'Cumul pondéré : volume modifié total / données source totales'
@@ -3062,6 +3070,7 @@ footer { color:var(--muted); font-size:12px; text-align:center; margin-top:24px;
         [void]$html.AppendLine("<div class=`"tile`"><div class=`"value`">$(ConvertTo-HtmlSafe $totalRow.'Occupation sur disque')</div><div class=`"label`">Volumétrie sauvegardée</div></div>")
         [void]$html.AppendLine("<div class=`"tile`"><div class=`"value`">$(ConvertTo-HtmlSafe $dailyTxt)</div><div class=`"label`">Taux de changement journalier</div></div>")
         [void]$html.AppendLine("<div class=`"tile`"><div class=`"value`">$(ConvertTo-HtmlSafe $totalRow.'Volume modifié moyen / jour')</div><div class=`"label`">Volume modifié / jour</div></div>")
+        [void]$html.AppendLine("<div class=`"tile`"><div class=`"value`">$(ConvertTo-HtmlSafe $totalRow.'Ratio réduction Veeam (lu / écrit)')</div><div class=`"label`">Ratio de réduction (lu / écrit)</div></div>")
     }
     [void]$html.AppendLine("<div class=`"tile`"><div class=`"value`">$($summary.NbJobs)</div><div class=`"label`">Jobs ($($summary.NbJobsActifs) actifs)</div></div>")
     [void]$html.AppendLine("<div class=`"tile`"><div class=`"value`">$($summary.NbJobsEchec)</div><div class=`"label`">Jobs en échec</div></div>")
